@@ -1,0 +1,201 @@
+═══════════════════════════════════════════════════════════════════════════════
+SEGMENTER — PIPELINE DOCUMENTATION
+═══════════════════════════════════════════════════════════════════════════════
+
+OVERVIEW
+────────
+SEGMENTER is a Next.js app (src/) with a Python helper script (scripts/).
+No intermediate files are written to disk during normal use — all state
+lives in React (in-memory). Temp audio files written by the transcription
+script are deleted as soon as Deepgram returns.
+
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 1 — FILE SELECTION + SEGMENTATION PROMPT  (UI: "1. Transcribe")
+═══════════════════════════════════════════════════════════════════════════════
+
+Component:  src/components/file-browser.tsx
+
+User selects ONE file:
+  - The final MP4 (or MOV/etc.) — used for audio extraction and transcription.
+
+After the video is selected, a segmentation prompt area appears:
+  - Default prompt: caller-show convention (identifies callers + host segments)
+  - Custom prompt: freeform textarea
+
+Button: "Transcribe + Segment" → runs transcription then segmentation in sequence.
+
+API called:  GET /api/browse?dir=<path>  →  filesystem directory listing
+
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 2 — TRANSCRIPTION  (UI: still "1. Transcribe")
+═══════════════════════════════════════════════════════════════════════════════
+
+API called:  POST /api/transcribe  { filePath }
+             → src/app/api/transcribe/route.ts
+             → spawns: python3 scripts/transcribe.py <filePath>
+
+scripts/transcribe.py:
+  1. ffprobe: reads audio stream start_time
+  2. ffmpeg:  extracts mono audio to /tmp/clipper-audio-XXXX.mp3
+  3. Deepgram nova-3: transcribes with word-level timestamps (no diarization)
+     If audio > 25MB: splits into 10-min chunks under /tmp/clipper-chunks-XXXX/
+  4. Applies audio offset to align Deepgram timestamps to video timeline
+  5. Streams SSE back: { status: "done", transcript: [...], duration: float }
+
+transcript[] shape:
+  { start: float, end: float, text: string,
+    words: [{ word, start, end, confidence }] }
+
+Temp files deleted after transcription completes.
+
+State written (page.tsx):
+  transcript = TranscriptEntry[]
+
+→ Immediately triggers segmentation.
+
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 3 — SEGMENTATION  (UI: still "1. Transcribe")
+═══════════════════════════════════════════════════════════════════════════════
+
+API called:  POST /api/segment  { transcript, prompt }
+             → src/app/api/segment/route.ts
+             → calls Claude (no Python)
+
+Claude receives: numbered transcript lines with timestamps + user prompt.
+Claude returns:  JSON array of segment objects:
+  { id, title, startLine, summary }
+
+Route enriches each segment with start/end timestamps from the transcript.
+
+State written (page.tsx):
+  segments = SegmentGroup[]
+    { id, title, startLine, endLine, start, end, summary }
+
+→ Advances to Step 4 (edit).
+
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 4 — SEGMENT EDITOR  (UI: "2. Edit Segments")
+═══════════════════════════════════════════════════════════════════════════════
+
+Component:  src/components/transcript-segment-editor.tsx
+
+Displays the full transcript grouped by segments with color-coded bands.
+
+User interactions:
+  - ✂️ (hover on any line except the first in a segment) → split segment here
+  - ✕ on segment header → merge with previous segment
+  - Click segment title → rename inline
+
+No API calls. No files written. State mutated in React only.
+
+→ User clicks "Export →" → Step 5.
+
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 5 — EXPORT  (UI: "3. Export")
+═══════════════════════════════════════════════════════════════════════════════
+
+Component:  src/components/segment-export-step.tsx
+
+Displays segment list with time ranges. Filler segments (title prefixed
+"Filler ") are dimmed and excluded by default; a checkbox toggles inclusion.
+
+The export step exposes TWO independent paths. They share the
+filler-include toggle but are otherwise unrelated; the user can run either,
+both, or neither.
+
+
+─── 5A. EXPORT FCPXML ────────────────────────────────────────────────────────
+
+On "Export FCPXML":
+  payload = exportable.map(s => ({ title, start, end }))
+
+  POST /api/export-fcpxml
+    body: { filePath, segments: payload }
+    → src/app/api/export-fcpxml/route.ts
+    → spawns: python3 scripts/export_fcpxml.py
+              <filePath> <segmentsJson> <outputPath>
+
+scripts/export_fcpxml.py:
+  1. ffprobe video → r_frame_rate, duration, width, height, audio_rate, audio_channels,
+                     embedded SMPTE timecode
+  2. Frame-snap each segment start/end via Fraction (exact rational)
+  3. Emit FCPXML 1.10 with:
+       - <format> from probed dimensions + frame duration
+       - <asset> referencing the MP4 with file:// URL, start = embedded TC
+       - <sequence> tcStart = embedded TC, with one <asset-clip> per segment
+         (offset = asset_tc + cumulative timeline pos,
+          start  = asset_tc + source pos,
+          duration = clip length)
+
+Response: FCPXML downloaded as <basename>_segmented.fcpxml.
+Imports into DaVinci Resolve as a single video+audio track timeline,
+one clip per segment, in segment order.
+
+Files created: <tmpdir>/clipper-fcpxml-<uuid>.fcpxml (deleted after download).
+
+
+─── 5B. EXPORT PER-SEGMENT MP4s (with optional CTA outro) ────────────────────
+
+User picks an optional CTA/outro clip via a native <input type="file">.
+The clip is uploaded as part of the request body (multipart form-data).
+If no outro is supplied, each kept segment is rendered solo.
+
+On "Export MP4s (zip)":
+  payload = exportable.map(s => ({ title, start, end }))
+
+  POST /api/export-mp4   (multipart/form-data)
+    fields:
+      filePath: string
+      segments: JSON string
+      outro:    File (optional)
+    → src/app/api/export-mp4/route.ts
+    → writes outro to <tmpdir>/clipper-outro-<uuid>.<ext> (if provided)
+    → spawns: python3 scripts/export_mp4.py
+              <filePath> <segmentsJson> <outputZip> [outroPath]
+
+scripts/export_mp4.py:
+  1. ffprobe main video → width, height, r_frame_rate, sample_rate, channels
+  2. Build normalization filters so the outro matches main:
+       v_norm: scale=W:H,setsar=1,fps=...,format=yuv420p
+       a_norm: aresample=<sr>,aformat=channel_layouts=mono|stereo
+  3. For each segment, spawn one ffmpeg pass with -filter_complex:
+       - Trim segment from input 0
+       - (if outro) normalize outro from input 1, concat segment+outro
+       - Re-encode H.264 (libx264 preset=fast crf=20) + AAC 192k, +faststart
+       - Write to <work>/NN - <safe-title>.mp4
+  4. Bundle all per-segment MP4s into the output ZIP (zipfile.ZIP_STORED)
+
+Response: ZIP downloaded as <basename>_segments.zip.
+Inside: 01 - <title>.mp4, 02 - <title>.mp4, ...
+Each MP4 = (segment audio+video) + (CTA, if provided), single concatenated stream.
+
+Files created: <tmpdir>/clipper-export-<uuid>.zip (deleted after download),
+              + per-segment MP4s in TemporaryDirectory cleaned up automatically.
+
+Route timeout: maxDuration = 600s (re-encoding is roughly real-time).
+
+
+═══════════════════════════════════════════════════════════════════════════════
+FILE REFERENCE MAP
+═══════════════════════════════════════════════════════════════════════════════
+
+src/app/page.tsx                              — app state, step routing
+src/components/file-browser.tsx               — step 1: file select + transcribe + segment
+src/components/transcript-segment-editor.tsx  — step 2: segment boundary editor
+src/components/segment-export-step.tsx        — step 3: FCPXML + per-segment MP4 export
+src/lib/types.ts                              — TranscriptEntry, SegmentGroup, WordTiming
+src/prompts/segment-system.ts                 — Claude segmentation system prompt
+src/app/api/_lib/spawn-python.ts              — venv-aware Python launcher
+src/app/api/browse/route.ts                   — filesystem browser
+src/app/api/transcribe/route.ts               — spawns transcribe.py
+src/app/api/segment/route.ts                  — Claude segmentation
+src/app/api/export-fcpxml/route.ts            — spawns export_fcpxml.py
+src/app/api/export-mp4/route.ts               — spawns export_mp4.py (multipart upload)
+scripts/transcribe.py                         — Deepgram + ffmpeg audio extraction
+scripts/export_fcpxml.py                      — single-track FCPXML generator
+scripts/export_mp4.py                         — per-segment MP4 renderer + zipper
