@@ -5,12 +5,13 @@ import asyncio
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from openai import OpenAI
 
@@ -99,12 +100,81 @@ def get_chunk_offsets(audio_path: str, num_chunks: int) -> List[float]:
     return offsets
 
 
-def build_transcript_entries(segments: list, words: list, offset: float) -> List[dict]:
-    """Build transcript entries from Whisper verbose_json response.
+# Matches one sentence: any run of non-terminal chars followed by one-or-more
+# `.!?` (so "..." and "!?" stay attached), or a trailing fragment without a
+# terminal mark.
+_SENTENCE_RE = re.compile(r"\S[^.!?]*[.!?]+|\S[^.!?]*$")
 
-    Whisper returns segments (sentence-level) and words (word-level).
-    We map words into their parent segments to produce the same
-    TranscriptEntry[] format the rest of the app expects.
+
+def _split_sentences(text: str) -> List[str]:
+    return [m.group(0).strip() for m in _SENTENCE_RE.finditer(text) if m.group(0).strip()]
+
+
+def _partition_words(seg_text: str, seg_words: list) -> List[Tuple[str, list]]:
+    """Split a Whisper segment's text into sentences and partition its word
+    list across those sentences.
+
+    Strategy: prefer to split on word-level terminal punctuation (Whisper
+    usually emits e.g. "you?" as a single word). If the segment text contains
+    sentence-ending marks that don't appear in any word, fall back to
+    proportional partitioning by word count so we still emit per-sentence
+    entries.
+    """
+    if not seg_words:
+        sents = _split_sentences(seg_text)
+        return [(s, []) for s in sents] if sents else ([(seg_text, [])] if seg_text else [])
+
+    # Pass 1: word-level grouping by terminal punctuation in the word string.
+    groups: List[list] = []
+    current: list = []
+    for w in seg_words:
+        current.append(w)
+        stripped = w["word"].strip()
+        if stripped and stripped[-1] in ".!?":
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+
+    sentences = _split_sentences(seg_text)
+
+    # If word-level splitting agrees with text-level splitting, prefer the
+    # text-level sentences (they preserve original punctuation/casing).
+    if len(groups) == len(sentences) and len(groups) > 0:
+        return list(zip(sentences, groups))
+
+    # If neither produces a split, treat the whole segment as one sentence.
+    if len(sentences) <= 1 and len(groups) <= 1:
+        text = sentences[0] if sentences else seg_text.strip()
+        return [(text, seg_words)]
+
+    # Fallback: split text into sentences and partition words proportionally
+    # by word count. Last sentence gets the remainder so we never lose words.
+    if not sentences:
+        sentences = [seg_text.strip()]
+    word_counts = [max(1, len(s.split())) for s in sentences]
+    total_expected = sum(word_counts)
+    total_actual = len(seg_words)
+    result: List[Tuple[str, list]] = []
+    idx = 0
+    for i, (sent, count) in enumerate(zip(sentences, word_counts)):
+        if i == len(sentences) - 1:
+            take = total_actual - idx
+        else:
+            take = round(count * total_actual / total_expected) if total_expected else count
+            take = max(1, min(take, total_actual - idx - (len(sentences) - i - 1)))
+        result.append((sent, seg_words[idx:idx + take]))
+        idx += take
+    return result
+
+
+def build_transcript_entries(segments: list, words: list, offset: float) -> List[dict]:
+    """Build sentence-grained transcript entries from Whisper response.
+
+    Whisper returns segments (rough chunks, often multi-sentence) and words
+    (word-level). We re-group words into sentences via terminal punctuation
+    (.!?) so each downstream TranscriptEntry is exactly one sentence — this
+    guarantees the segmenter can only pick boundaries between sentences.
     """
     entries: List[dict] = []
 
@@ -113,26 +183,31 @@ def build_transcript_entries(segments: list, words: list, offset: float) -> List
         seg_end = seg.get("end", 0)
         seg_text = seg.get("text", "").strip()
 
-        # Find words that belong to this segment
         seg_words = []
         for w in words:
             w_start = w.get("start", 0)
             w_end = w.get("end", 0)
-            # Word belongs to segment if it overlaps
             if w_start >= seg_start - 0.01 and w_end <= seg_end + 0.01:
                 seg_words.append({
-                    "word": w.get("word", "").strip(),
+                    "word": (w.get("word") or "").strip(),
                     "start": round(w_start + offset, 3),
                     "end": round(w_end + offset, 3),
-                    "confidence": None,  # Whisper doesn't provide per-word confidence
+                    "confidence": None,
                 })
 
-        entries.append({
-            "start": round(seg_start + offset, 2),
-            "end": round(seg_end + offset, 2),
-            "text": seg_text,
-            "words": seg_words,
-        })
+        for sent_text, sent_words in _partition_words(seg_text, seg_words):
+            if sent_words:
+                start = sent_words[0]["start"]
+                end = sent_words[-1]["end"]
+            else:
+                start = round(seg_start + offset, 2)
+                end = round(seg_end + offset, 2)
+            entries.append({
+                "start": round(start, 2),
+                "end": round(end, 2),
+                "text": sent_text,
+                "words": sent_words,
+            })
 
     return entries
 

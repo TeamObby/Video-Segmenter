@@ -47,7 +47,6 @@ type TxStatus = "extracting_audio" | "chunking_audio" | "transcribing" | "done" 
 
 const DEFAULT_SEGMENT_PROMPT =
   "Segment this video by topic. Each time the speaker shifts to a meaningfully different subject, start a new segment.\n\n" +
-  "Use word-level precision — pick the EXACT word from the [WORDS] data for startSec and endSec.\n\n" +
   "If there are multiple speakers, also split on speaker changes. " +
   "Label each segment with a short descriptive title summarizing the topic discussed.\n\n" +
   "Any filler content (intros, outros, off-topic banter, technical setup) " +
@@ -70,9 +69,12 @@ export default function FileBrowser({ onComplete }: Props) {
   const [txProgress, setTxProgress] = useState(0);
   const [txError, setTxError] = useState<string | null>(null);
 
-  // Segment prompt
-  const [promptMode, setPromptMode] = useState<"default" | "custom">("default");
-  const [customPrompt, setCustomPrompt] = useState("");
+  // Segment prompt — draft is always editable; refined is filled after AI refinement.
+  const [draftPrompt, setDraftPrompt] = useState(DEFAULT_SEGMENT_PROMPT);
+  const [refinedPrompt, setRefinedPrompt] = useState("");
+  const [activeTab, setActiveTab] = useState<"draft" | "refined">("draft");
+  const [refining, setRefining] = useState(false);
+  const [refineError, setRefineError] = useState<string | null>(null);
   const [segError, setSegError] = useState<string | null>(null);
 
   const browse = async (targetDir?: string) => {
@@ -101,8 +103,45 @@ export default function FileBrowser({ onComplete }: Props) {
     if (isVideo(entry.name)) { setVideoPath(entry.path); setVideoName(entry.name); }
   };
 
-  const activePrompt = promptMode === "default" ? DEFAULT_SEGMENT_PROMPT : customPrompt;
+  const activePrompt = activeTab === "refined" ? refinedPrompt : draftPrompt;
   const videoSelected = !!videoPath;
+  const canSubmit = !!activePrompt.trim();
+
+  const refineDraft = async () => {
+    if (!draftPrompt.trim() || refining) return;
+    setRefining(true);
+    setRefineError(null);
+    try {
+      const res = await fetch("/api/refine-prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft: draftPrompt }),
+      });
+      const ct = res.headers.get("content-type") || "";
+      if (!ct.includes("application/json")) {
+        const text = (await res.text()).slice(0, 200);
+        if (res.status === 404) {
+          setRefineError(
+            "Refine route not found (404). Restart `npm run dev` so Next picks up the new /api/refine-prompt route.",
+          );
+        } else {
+          setRefineError(`Refine failed (${res.status}): ${text}`);
+        }
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        setRefineError(data.error || `Refine failed (${res.status})`);
+      } else {
+        setRefinedPrompt(data.refined);
+        setActiveTab("refined");
+      }
+    } catch (e: unknown) {
+      setRefineError(e instanceof Error ? e.message : "Refine failed");
+    } finally {
+      setRefining(false);
+    }
+  };
 
   const runSegmentation = async (t: TranscriptEntry[]) => {
     setPhase("segmenting");
@@ -168,7 +207,7 @@ export default function FileBrowser({ onComplete }: Props) {
               setTxStatus("transcribing");
               const pct = msg.total > 1 ? Math.round(45 + (msg.chunk / msg.total) * 45) : 60;
               setTxProgress(pct);
-              setTxStatusText(msg.total > 1 ? `Transcribing chunk ${msg.chunk} / ${msg.total}...` : "Transcribing with Deepgram nova-3...");
+              setTxStatusText(msg.total > 1 ? `Transcribing chunk ${msg.chunk} / ${msg.total}...` : "Transcribing with GPT Speech Model...");
             } else if (msg.status === "done" && msg.transcript) {
               setTxStatus("done"); setTxProgress(100);
               const t: TranscriptEntry[] = msg.transcript;
@@ -220,38 +259,89 @@ export default function FileBrowser({ onComplete }: Props) {
           {/* Segment prompt — appears when video selected */}
           {videoSelected && (
             <div className="mb-6 rounded-xl border border-neutral-800 bg-neutral-900/50 p-5">
-              <p className="text-sm font-semibold text-white mb-3">Segmentation Prompt</p>
-              <div className="flex gap-2 mb-4">
+              <div className="flex items-baseline justify-between mb-3">
+                <p className="text-sm font-semibold text-white">Segmentation Prompt</p>
+                <p className="text-xs text-neutral-500">
+                  {activeTab === "refined" ? "Using refined ✨" : "Using draft"}
+                </p>
+              </div>
+
+              {/* Tabs */}
+              <div className="flex gap-1 mb-3 border-b border-neutral-800">
                 <button
-                  onClick={() => setPromptMode("default")}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${promptMode === "default" ? "bg-cyan-600 text-white" : "bg-neutral-800 text-neutral-400 hover:text-white"}`}
+                  onClick={() => setActiveTab("draft")}
+                  className={`px-3 py-2 text-xs font-medium transition-colors border-b-2 -mb-px ${
+                    activeTab === "draft"
+                      ? "border-cyan-500 text-white"
+                      : "border-transparent text-neutral-500 hover:text-neutral-300"
+                  }`}
                 >
-                  Default
+                  Draft
                 </button>
                 <button
-                  onClick={() => setPromptMode("custom")}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${promptMode === "custom" ? "bg-cyan-600 text-white" : "bg-neutral-800 text-neutral-400 hover:text-white"}`}
+                  onClick={() => refinedPrompt && setActiveTab("refined")}
+                  disabled={!refinedPrompt}
+                  className={`px-3 py-2 text-xs font-medium transition-colors border-b-2 -mb-px ${
+                    activeTab === "refined"
+                      ? "border-cyan-500 text-white"
+                      : refinedPrompt
+                      ? "border-transparent text-neutral-500 hover:text-neutral-300"
+                      : "border-transparent text-neutral-700 cursor-not-allowed"
+                  }`}
                 >
-                  Custom
+                  ✨ Refined {refinedPrompt ? "" : "(empty)"}
                 </button>
               </div>
 
-              {promptMode === "default" ? (
-                <div className="bg-neutral-950 border border-neutral-700 rounded-lg p-3 mb-4 max-h-[120px] overflow-y-auto">
-                  <p className="text-xs text-neutral-400 leading-relaxed">{DEFAULT_SEGMENT_PROMPT}</p>
-                </div>
+              {/* Editable textarea for active tab */}
+              {activeTab === "draft" ? (
+                <Textarea
+                  value={draftPrompt}
+                  onChange={(e) => setDraftPrompt(e.target.value)}
+                  placeholder="Describe how to segment this video — by topic, by speaker, by caller..."
+                  className="min-h-[140px] bg-neutral-950 border-neutral-700 text-white placeholder:text-neutral-600 mb-3 text-sm"
+                />
               ) : (
                 <Textarea
-                  value={customPrompt}
-                  onChange={(e) => setCustomPrompt(e.target.value)}
-                  placeholder="Describe how to segment this video — e.g. split by topic, by speaker, by caller..."
-                  className="min-h-[100px] bg-neutral-950 border-neutral-700 text-white placeholder:text-neutral-600 mb-4 text-sm"
+                  value={refinedPrompt}
+                  onChange={(e) => setRefinedPrompt(e.target.value)}
+                  className="min-h-[140px] bg-neutral-950 border-cyan-900/40 text-white mb-3 text-sm"
                 />
+              )}
+
+              {/* Refine button + error */}
+              <div className="flex items-center gap-2 mb-4">
+                <Button
+                  type="button"
+                  onClick={refineDraft}
+                  disabled={!draftPrompt.trim() || refining}
+                  variant="outline"
+                  className="bg-neutral-900 border-neutral-700 text-neutral-200 hover:bg-neutral-800 hover:text-white text-xs disabled:opacity-40"
+                >
+                  {refining ? (
+                    <span className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-cyan-500 animate-pulse" />
+                      Refining…
+                    </span>
+                  ) : refinedPrompt ? (
+                    "✨ Re-refine draft"
+                  ) : (
+                    "✨ Refine draft with AI"
+                  )}
+                </Button>
+                <span className="text-xs text-neutral-600">
+                  GPT rewrites your draft into a clearer prompt
+                </span>
+              </div>
+              {refineError && (
+                <div className="text-red-400 text-xs mb-3 p-2 bg-red-950/20 border border-red-900/30 rounded-lg">
+                  {refineError}
+                </div>
               )}
 
               <Button
                 onClick={startTranscription}
-                disabled={promptMode === "custom" && !customPrompt.trim()}
+                disabled={!canSubmit}
                 className="w-full bg-cyan-600 hover:bg-cyan-700 text-white font-semibold disabled:opacity-40"
               >
                 Transcribe + Segment →

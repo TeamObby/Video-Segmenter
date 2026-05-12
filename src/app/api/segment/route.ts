@@ -55,25 +55,16 @@ function runClaude(systemPrompt: string, userPrompt: string): Promise<string> {
   });
 }
 
-interface WordTiming {
-  word: string;
-  start: number;
-  end: number;
-}
-
 interface TranscriptLine {
   start: number;
   end: number;
   text: string;
-  words?: WordTiming[];
 }
 
 interface ClaudeSegment {
   id?: number;
   title?: string;
   startLine?: number;
-  startSec?: number;
-  endSec?: number;
   summary?: string;
 }
 
@@ -92,15 +83,7 @@ export async function POST(req: NextRequest) {
     }
 
     const transcriptText = transcript
-      .map((t, i) => {
-        const header = `[LINE ${i}] [${t.start}s-${t.end}s] ${t.text}`;
-        const words = t.words ?? [];
-        if (words.length === 0) return header;
-        const wordsLine = words
-          .map((w) => `${w.word}@${w.start.toFixed(2)}`)
-          .join(" ");
-        return `${header}\n[WORDS ${i}] ${wordsLine}`;
-      })
+      .map((t, i) => `[LINE ${i}] [${t.start}s-${t.end}s] ${t.text}`)
       .join("\n");
 
     // Embed JSON format requirement directly in the user message so it can't be lost
@@ -138,40 +121,28 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Enrich segments with start/end timestamps. Prefer Claude's word-level
-    // startSec/endSec when present and sane; fall back to line-level otherwise.
+    // Each transcript line is one sentence, so segments cut cleanly on
+    // line boundaries — no mid-line word-level adjustment needed.
     const enriched = segments.map((seg, i) => {
-      const startIdx = seg.startLine ?? 0;
+      const startIdx = Math.max(
+        0,
+        Math.min(seg.startLine ?? 0, transcript.length - 1),
+      );
       const endIdx =
         i + 1 < segments.length
-          ? (segments[i + 1].startLine ?? startIdx + 1) - 1
+          ? Math.max(
+              startIdx,
+              (segments[i + 1].startLine ?? startIdx + 1) - 1,
+            )
           : transcript.length - 1;
-
-      const lineStart = transcript[startIdx]?.start ?? 0;
-      const lineEnd = transcript[endIdx]?.end ?? 0;
-
-      const startSec =
-        typeof seg.startSec === "number" &&
-        seg.startSec >= lineStart &&
-        seg.startSec <= lineEnd
-          ? seg.startSec
-          : lineStart;
-
-      const endSec =
-        typeof seg.endSec === "number" &&
-        seg.endSec >= lineStart &&
-        seg.endSec <= lineEnd &&
-        seg.endSec > startSec
-          ? seg.endSec
-          : lineEnd;
 
       return {
         id: seg.id ?? i + 1,
         title: seg.title ?? `Segment ${i + 1}`,
         startLine: startIdx,
         endLine: endIdx,
-        start: startSec,
-        end: endSec,
+        start: transcript[startIdx]?.start ?? 0,
+        end: transcript[endIdx]?.end ?? 0,
         summary: seg.summary ?? "",
       };
     });
